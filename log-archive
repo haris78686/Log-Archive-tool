@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# log-archive  Archive logs into a timestamped tar.gz and record the action.
+# Usage: log-archive [-d dest_dir] [-r retention_days] [-m] [-n] <log-directory>
+#   -d dest_dir        Destination directory for archives (default: <log-dir>/archives)
+#   -r retention_days  Delete archives older than this many days (optional)
+#   -m                 Move logs into archive (remove originals after successful archive)
+#   -n                 Dry-run (show what would be done, don't perform)
+#   -h                 Show help
+
+set -euo pipefail
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [-d dest_dir] [-r retention_days] [-m] [-n] <log-directory>
+
+  -d dest_dir        Destination directory for archives (default: <log-dir>/archives)
+  -r retention_days  Delete archives older than this many days (optional)
+  -m                 Move logs into archive (remove originals after successful archive)
+  -n                 Dry-run (show what would be done, don't perform)
+  -h                 Show this help
+EOF
+  exit 1
+}
+
+# Defaults
+DEST_DIR=""
+RETENTION_DAYS=""
+MOVE_AFTER=false
+DRY_RUN=false
+
+# Parse options
+while getopts ":d:r:mnh" opt; do
+  case "$opt" in
+    d) DEST_DIR="$OPTARG" ;;
+    r) RETENTION_DAYS="$OPTARG" ;;
+    m) MOVE_AFTER=true ;;
+    n) DRY_RUN=true ;;
+    h) usage ;;
+    \?) echo "Invalid option: -$OPTARG" >&2; usage ;;
+    :) echo "Option -$OPTARG requires an argument." >&2; usage ;;
+  esac
+done
+shift $((OPTIND-1))
+
+# Validate positional argument
+if [ $# -lt 1 ]; then
+  echo "Error: missing <log-directory>" >&2
+  usage
+fi
+
+LOG_DIR="$1"
+
+# Resolve absolute paths
+LOG_DIR="$(readlink -f "$LOG_DIR")"
+if [ -z "$DEST_DIR" ]; then
+  DEST_DIR="${LOG_DIR%/}/archives"
+else
+  DEST_DIR="$(readlink -f "$DEST_DIR")"
+fi
+
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+HOST="$(hostname -s)"
+ARCHIVE_NAME="logs_archive_${TIMESTAMP}_${HOST}.tar.gz"
+ARCHIVE_PATH="${DEST_DIR%/}/${ARCHIVE_NAME}"
+LOGFILE="${DEST_DIR%/}/archive.log"
+
+# Safety checks
+if [ ! -d "$LOG_DIR" ]; then
+  echo "Error: log directory '$LOG_DIR' does not exist." >&2
+  exit 2
+fi
+
+# If we suspect run must be as root (common for /var/log), warn if not writable
+if [ ! -w "$(dirname "$DEST_DIR")" ] && [ "$(id -u)" -ne 0 ]; then
+  echo "Warning: destination parent directory is not writable by this user. You may need to run with sudo." >&2
+fi
+
+# Create destination directory
+if $DRY_RUN; then
+  echo "[DRY-RUN] Would create destination dir: $DEST_DIR"
+else
+  mkdir -p "$DEST_DIR"
+fi
+
+# Create archive (tar.gz)
+echo "Starting archive: source='$LOG_DIR' -> dest='$ARCHIVE_PATH'"
+if $DRY_RUN; then
+  echo "[DRY-RUN] tar -czf \"$ARCHIVE_PATH\" -C \"$LOG_DIR\" ."
+else
+  # Use tar from inside LOG_DIR to preserve relative structure (no leading /)
+  tar -czf "$ARCHIVE_PATH" -C "$LOG_DIR" . || {
+    echo "Error: tar failed." >&2
+    exit 3
+  }
+fi
+
+# Optionally remove original logs (move semantics)
+if $MOVE_AFTER; then
+  if $DRY_RUN; then
+    echo "[DRY-RUN] Would remove files under $LOG_DIR (after successful archive)"
+  else
+    # Be conservative: remove only regular files, keep directories intact
+    echo "Removing archived regular files from $LOG_DIR ..."
+    find "$LOG_DIR" -type f -maxdepth 1 -print0 | xargs -0 -r rm -f --
+    # Note: the above removes files directly under LOG_DIR only. Adjust if you want deeper
+  fi
+fi
+
+# Log the archive action
+ARCHIVE_SIZE=""
+if $DRY_RUN; then
+  ARCHIVE_SIZE="[DRY-RUN]"
+else
+  if [ -f "$ARCHIVE_PATH" ]; then
+    ARCHIVE_SIZE="$(stat -c%s "$ARCHIVE_PATH")"
+  else
+    echo "Warning: Archive not found at $ARCHIVE_PATH" >&2
+    ARCHIVE_SIZE="[missing]"
+  fi
+fi
+
+LOG_ENTRY="$(date '+%Y-%m-%d %H:%M:%S') | source='$LOG_DIR' | archive='$ARCHIVE_PATH' | size_bytes=$ARCHIVE_SIZE | moved=$MOVE_AFTER"
+if $DRY_RUN; then
+  echo "[DRY-RUN] Would append to log: $LOG_ENTRY"
+else
+  echo "$LOG_ENTRY" >> "$LOGFILE"
+  echo "Logged action to $LOGFILE"
+fi
+
+# Retention: delete old archives
+if [ -n "$RETENTION_DAYS" ]; then
+  if $DRY_RUN; then
+    echo "[DRY-RUN] Would delete archives in $DEST_DIR older than $RETENTION_DAYS days"
+  else
+    echo "Removing archives older than $RETENTION_DAYS days from $DEST_DIR ..."
+    find "$DEST_DIR" -maxdepth 1 -type f -name 'logs_archive_*.tar.gz' -mtime +"$RETENTION_DAYS" -print -exec rm -f -- {} \;
+  fi
+fi
+
+echo "Done. Archive: $ARCHIVE_PATH"
+exit 0

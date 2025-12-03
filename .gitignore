@@ -1,0 +1,19 @@
+cat > .gitignore << 'EOF'
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# VS Code folders
+.vscode/
+
+# Logs and archives
+*.log
+*.tar.gz
+archives/
+
+# Temporary files
+*.tmp
+*.swp
+*~
+EOF
